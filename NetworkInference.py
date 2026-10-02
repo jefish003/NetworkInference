@@ -5,13 +5,14 @@ Created on Tue Apr 29 18:25:12 2025
 @author: jefis
 """
 
-from sklearn.neighbors import KernelDensity
+from sklearn.neighbors import KernelDensity, NearestNeighbors
 from sklearn.linear_model import LinearRegression
 import scipy as sp
 from scipy.spatial import distance
 from scipy.spatial.distance import cdist
 from scipy.special import gamma as Gamma
 from scipy.special import digamma as Digamma
+from scipy.special import gammaln
 from sklearn.linear_model import LassoLarsIC
 from sklearn.linear_model import LassoCV
 import scipy.stats as SStats
@@ -27,7 +28,7 @@ from joblib import Parallel, delayed
 import multiprocessing
 
 """Written by Jeremie Fish, 
-   Last Update: Feb 10th 2026
+   Last Update: October 2nd 2026
    
    Depending on method used please cite the appropriate papers..."""
 
@@ -104,6 +105,9 @@ class NetworkInference:
         self.Gaussian_Epsilon = None
         self.Logistic_parameter_r = None
         self.Logistic_Coupling = None
+        self.Tent_Map_Coupling = None
+        self.Sine_Map_a = None
+        self.Sine_Map_Coupling = None
         self.Armillotta_Poisson_Betas = None
         self.Armillotta_Poisson_Lambda_0 = None
         
@@ -120,6 +124,15 @@ class NetworkInference:
         #Potentially handle data issue, set to true to adjust correlation matrix to handle 0's
         self.adjust_correlation = False 
         self.correlation_adjustment_factor = 1e-5
+    
+    def set_Tent_Map_Coupling(self,sigma):
+        self.Tent_Map_Coupling = sigma
+    
+    def set_Sine_Map_a(self,a):
+        self.Sine_Map_a = a
+        
+    def set_Sine_Map_Coupling(self,sigma):
+        self.Sine_Map_Coupling = sigma
         
     def set_adjust_correlation(self,adjust):
         self.adjust_correlation = adjust
@@ -295,6 +308,16 @@ class NetworkInference:
         if nu <= 0:
             raise ValueError("Student-t degrees of freedom must be positive.")
         self.StudentT_nu = nu
+
+    def return_Tent_Map_Coupling(self):
+        return self.Tent_Map_Coupling
+    
+    def return_Sine_Map_a(self):
+        return self.Sine_Map_a
+        
+    def return_Sine_Map_Coupling(self):
+        return self.Sine_Map_Coupling
+
 
     def return_StudentT_nu(self):
         return self.StudentT_nu
@@ -481,6 +504,9 @@ class NetworkInference:
         Save_Dict['Gaussian_Epsilon'] = self.Gaussian_Epsilon
         Save_Dict['Logistic_parameter_r'] = self.Logistic_parameter_r
         Save_Dict['Logistic_Coupling'] = self.Logistic_Coupling
+        Save_Dict['Tent_Map_Coupling'] = self.Tent_Map_Coupling
+        Save_Dict['Sine_Map_a'] = self.Sine_Map_a        
+        Save_Dict['Sine_Map_Coupling'] = self.Sine_Map_Coupling
         Save_Dict['Armillotta_Poisson_Betas'] = self.Armillotta_Poisson_Betas
         Save_Dict['Armillotta_Poisson_Lambda_0'] = self.Armillotta_Poisson_Lambda_0
         Save_Dict['Available_Inference_Methods'] = self.Available_Inference_Methods
@@ -569,6 +595,9 @@ class NetworkInference:
         self.set_Gaussian_Epsilon(Load_Dict['Gaussian_Epsilon'])
         self.set_Logistic_parameter_r(Load_Dict['Logistic_parameter_r'])
         self.set_Logistic_Coupling(Load_Dict['Logistic_Coupling'])
+        self.set_Tent_Map_Coupling(Load_Dict['Tent_Map_Coupling'])
+        self.set_Sine_Map_a(Load_Dict['Sine_Map_a'])        
+        self.set_Sine_Map_Coupling(Load_Dict['Sine_Map_Coupling'])            
         self.set_Armillotta_Poisson_Betas(Load_Dict['Armillotta_Poisson_Betas'])
         self.set_Armillotta_Poisson_Lambda_0(Load_Dict['Armillotta_Poisson_Lambda_0'])
         self.set_Available_Inference_Methods(Load_Dict['Available_Inference_Methods'])
@@ -612,6 +641,64 @@ class NetworkInference:
     def Logistic_Map(self,X,r):
         
         return r*X*(1-X)
+    
+    def Tent_Map(self,X):
+        
+        Xnew = np.zeros(X.shape)
+        Wh = np.where(X<0.5)
+        Xnew[Wh] = 2*X[Wh]
+        Wh = np.where(X>=0.5)
+        Xnew[Wh] = 2*(1-X[Wh])
+        
+        return Xnew
+        
+    def Sine_Map(self,X,a):
+        return a*np.sin(np.pi*X)
+    
+    def Gen_Sine_Map_Dynamics(self,a = 0.5, sigma=0.1):
+        if self.NetworkAdjacency is None:
+            raise ValueError("Missing adjacency matrix, please add this using set_NetworkAdjacency")
+        self.Sine_Map_a = a
+        self.Sine_Map_Coupling = sigma
+        T = self.T
+        A = self.NetworkAdjacency
+        #Must adjust the adjacency matrix so that dynamics stay in [0,1]
+        A = A/np.sum(A,axis=1)
+        A = A.T 
+        A[np.isnan(A)] = 0
+        A[np.isinf(A)] = 0
+        #Since the row sums equal to 1 the Laplacian matrix is easy...
+        L = np.eye(self.n)-A
+        L = np.array(L)    
+        XY = np.zeros((T,self.n))
+        XY[0,:] = np.random.rand(self.n)
+        for i in range(1,T):
+            XY[i,:] = self.Sine_Map(XY[i-1,:],a)-sigma*np.dot(L,self.Sine_Map(XY[i-1,:],a)).T
+            
+        self.XY = XY   
+
+    
+    def Gen_Tent_Map_Dynamics(self,sigma=0.1):
+        if self.NetworkAdjacency is None:
+            raise ValueError("Missing adjacency matrix, please add this using set_NetworkAdjacency")
+        self.Tent_Map_Coupling = sigma
+        T = self.T
+        A = self.NetworkAdjacency
+        self.Tent_Map_Coupling = sigma
+        #Must adjust the adjacency matrix so that dynamics stay in [0,1]
+        A = A/np.sum(A,axis=1)
+        A = A.T 
+        A[np.isnan(A)] = 0
+        A[np.isinf(A)] = 0
+        #Since the row sums equal to 1 the Laplacian matrix is easy...
+        L = np.eye(self.n)-A
+        L = np.array(L)    
+        XY = np.zeros((T,self.n))
+        XY[0,:] = np.random.rand(self.n)
+        for i in range(1,T):
+            XY[i,:] = self.Tent_Map(XY[i-1,:])-sigma*np.dot(L,self.Tent_Map(XY[i-1,:])).T
+            
+        self.XY = XY        
         
     def Gen_Logistic_Dynamics(self,r=3.99,sigma=0.1):
         """Network coupled logistic map, r is the logistic map parameter
@@ -1134,30 +1221,101 @@ class NetworkInference:
         U, S, Vt = svd_Yi
         transformed = np.dot(Z_i, Vt.T) / S
         return np.sum(transformed**2) <= 1
-
-    def Entropy_GKNN(self,X, k,Xdist):
-        """A method for estimating entropy (which will be used for estimating mutual
-        informations needed in Causation entropy) which comes from the paper
-        'Geometric k-nearest neighbor estimation of entropy and mutual information'
-        by Lord, Sun and Bollt
+ 
+    def unit_ball_volume(self,d):
         """
+        Volume of unit ball in R^d
+        """
+        return np.exp(
+            (d/2.0)*np.log(np.pi)
+            - gammaln(d/2.0 + 1)
+        )
+
+     
+    def Entropy_GKNN(
+            self,
+            X,
+            k=10,
+            regularization=1e-12):
         k = self.KNN_K
-        N, d = X.shape
-        Xknn = np.zeros((N, k), dtype=int)
-    
+        N, D = X.shape
+
+        nn = NearestNeighbors(
+            n_neighbors=k + 1
+        ).fit(X)
+
+        distances, indices = nn.kneighbors(X)
+
+        c_d = self.unit_ball_volume(D)
+
+        log_volumes = np.zeros(N)
+
         for i in range(N):
-            Xknn[i, :] = np.argsort(Xdist[i, :])[1:k+1]
-        H_X = np.log(N) + np.log(np.pi**(d/2) / Gamma(1 + d/2))
-        H_X += d / N * np.sum([np.log(self.l2dist(X[i, :], X[Xknn[i, k-1], :])) for i in range(N)])
-        H_X += 1 / N * np.sum([-np.log(max(1, np.sum([self.hyperellipsoid_check(np.linalg.svd(Y_i), Z_i[j, :]) for j in range(k)])))
-            + np.sum([np.log(sing_Yi[l] / sing_Yi[0]) for l in range(d)])
-        for i in range(N)
-        for Y_i in [X[np.append([i], Xknn[i, :]), :] - np.mean(X[np.append([i], Xknn[i, :]), :], axis=0)]
-        for svd_Yi in [np.linalg.svd(Y_i)]
-        for sing_Yi in [svd_Yi[1]]
-        for Z_i in [X[Xknn[i, :], :] - X[i, :]]
-    ])
-        return H_X
+
+            nbr_idx = indices[i]
+
+            local_pts = X[nbr_idx]
+
+            center = X[i]
+
+            centered = local_pts - center
+
+            _, S, _ = np.linalg.svd(
+                centered,
+                full_matrices=False
+            )
+
+            S = np.maximum(
+                S,
+                regularization
+            )
+
+            # k-th neighbor distance
+            eps = distances[i, k]
+
+            # anisotropy correction
+            shape = S / S[0]
+
+            # ellipsoid semi-axis lengths
+            axes = eps * shape
+
+            vol = c_d * np.prod(axes)
+
+            log_volumes[i] = np.log(
+                max(vol, regularization)
+            )
+
+        H = (
+            Digamma(N)
+            - Digamma(k)
+            + np.mean(log_volumes)
+        )
+
+        return H    
+
+    # def Entropy_GKNN(self,X, k,Xdist):
+    #     """A method for estimating entropy (which will be used for estimating mutual
+    #     informations needed in Causation entropy) which comes from the paper
+    #     'Geometric k-nearest neighbor estimation of entropy and mutual information'
+    #     by Lord, Sun and Bollt
+    #     """
+    #     k = self.KNN_K
+    #     N, d = X.shape
+    #     Xknn = np.zeros((N, k), dtype=int)
+    
+    #     for i in range(N):
+    #         Xknn[i, :] = np.argsort(Xdist[i, :])[1:k+1]
+    #     H_X = np.log(N) + np.log(np.pi**(d/2) / Gamma(1 + d/2))
+    #     H_X += d / N * np.sum([np.log(self.l2dist(X[i, :], X[Xknn[i, k-1], :])) for i in range(N)])
+    #     H_X += 1 / N * np.sum([-np.log(max(1, np.sum([self.hyperellipsoid_check(np.linalg.svd(Y_i), Z_i[j, :]) for j in range(k)])))
+    #         + np.sum([np.log(sing_Yi[l] / sing_Yi[0]) for l in range(d)])
+    #     for i in range(N)
+    #     for Y_i in [X[np.append([i], Xknn[i, :]), :] - np.mean(X[np.append([i], Xknn[i, :]), :], axis=0)]
+    #     for svd_Yi in [np.linalg.svd(Y_i)]
+    #     for sing_Yi in [svd_Yi[1]]
+    #     for Z_i in [X[Xknn[i, :], :] - X[i, :]]
+    # ])
+    #     return H_X
 
     def MI_GKNN(self,X, Y):
         """A method for estimating Mutual information (which will be 
@@ -1165,16 +1323,49 @@ class NetworkInference:
         'Geometric k-nearest neighbor estimation of entropy and mutual information'
         by Lord, Sun and Bollt
         """        
-        Xdist = cdist(X, X, metric='euclidean')
-        Ydist = cdist(Y, Y, metric='euclidean')
-        XYdist = cdist(np.hstack((X, Y)), np.hstack((X, Y)), metric='euclidean')
     
-        HX = self.Entropy_GKNN(X, self.KNN_K, Xdist)
-        HY = self.Entropy_GKNN(Y, self.KNN_K, Ydist)
-        HXY = self.Entropy_GKNN(np.hstack((X, Y)), self.KNN_K, XYdist)
+        HX = self.Entropy_GKNN(X, self.KNN_K)
+        HY = self.Entropy_GKNN(Y, self.KNN_K)
+        HXY = self.Entropy_GKNN(np.hstack((X, Y)), self.KNN_K)
     
         return HX + HY - HXY    
     
+    # def MI_GKNN(self,X, Y):
+    #     """A method for estimating Mutual information (which will be 
+    #     needed in Causation entropy) which comes from the paper
+    #     'Geometric k-nearest neighbor estimation of entropy and mutual information'
+    #     by Lord, Sun and Bollt
+    #     """        
+    #     Xdist = cdist(X, X, metric='euclidean')
+    #     Ydist = cdist(Y, Y, metric='euclidean')
+    #     XYdist = cdist(np.hstack((X, Y)), np.hstack((X, Y)), metric='euclidean')
+    
+    #     HX = self.Entropy_GKNN(X, self.KNN_K, Xdist)
+    #     HY = self.Entropy_GKNN(Y, self.KNN_K, Ydist)
+    #     HXY = self.Entropy_GKNN(np.hstack((X, Y)), self.KNN_K, XYdist)
+    
+    #     return HX + HY - HXY      
+    
+    # def Compute_CMI_Geometric_KNN(self,X):
+    #     """A method for estimating CMI (which will be
+    #     needed in Causation entropy) which comes from the paper
+    #     'Geometric k-nearest neighbor estimation of entropy and mutual information'
+    #     by Lord, Sun and Bollt
+    #     """        
+        
+    #     if self.Z is None:
+    #         return self.MI_GKNN(X,self.Y)
+    #     YZdist = cdist(np.hstack((self.Y, self.Z)), np.hstack((self.Y, self.Z)), metric='euclidean')
+    #     XZdist = cdist(np.hstack((X, self.Z)), np.hstack((X, self.Z)), metric='euclidean')
+    #     XYZdist = cdist(np.hstack((X, self.Y,self.Z)), np.hstack((X, self.Y,self.Z)), metric='euclidean')
+    #     Zdist = cdist(self.Z, self.Z, metric='euclidean')
+    #     HZ = self.Entropy_GKNN(self.Z, self.KNN_K, Zdist)
+    #     HXZ = self.Entropy_GKNN(np.hstack((X, self.Z)), self.KNN_K, XZdist)
+    #     HYZ = self.Entropy_GKNN(np.hstack((self.Y, self.Z)), self.KNN_K, YZdist)
+    #     HXYZ = self.Entropy_GKNN(np.hstack((X, self.Y,self.Z)), self.KNN_K, XYZdist)
+    #     return HXZ+HYZ-HXYZ-HZ
+
+
     def Compute_CMI_Geometric_KNN(self,X):
         """A method for estimating CMI (which will be
         needed in Causation entropy) which comes from the paper
@@ -1184,16 +1375,14 @@ class NetworkInference:
         
         if self.Z is None:
             return self.MI_GKNN(X,self.Y)
-        YZdist = cdist(np.hstack((self.Y, self.Z)), np.hstack((self.Y, self.Z)), metric='euclidean')
-        XZdist = cdist(np.hstack((X, self.Z)), np.hstack((X, self.Z)), metric='euclidean')
-        XYZdist = cdist(np.hstack((X, self.Y,self.Z)), np.hstack((X, self.Y,self.Z)), metric='euclidean')
-        Zdist = cdist(self.Z, self.Z, metric='euclidean')
-        HZ = self.Entropy_GKNN(self.Z, self.KNN_K, Zdist)
-        HXZ = self.Entropy_GKNN(np.hstack((X, self.Z)), self.KNN_K, XZdist)
-        HYZ = self.Entropy_GKNN(np.hstack((self.Y, self.Z)), self.KNN_K, YZdist)
-        HXYZ = self.Entropy_GKNN(np.hstack((X, self.Y,self.Z)), self.KNN_K, XYZdist)
-        return HXZ+HYZ-HXYZ-HZ
 
+        HZ = self.Entropy_GKNN(self.Z, self.KNN_K)
+        HXZ = self.Entropy_GKNN(np.hstack((X, self.Z)), self.KNN_K)
+        HYZ = self.Entropy_GKNN(np.hstack((self.Y, self.Z)), self.KNN_K)
+        HXYZ = self.Entropy_GKNN(np.hstack((X, self.Y,self.Z)), self.KNN_K)
+
+    
+        return HXZ+HYZ-HXYZ-HZ
     
             
     def Compute_CMI_NegativeBinomial(self,X):
@@ -1822,7 +2011,7 @@ class NetworkInference:
         
         return Conditionals
             
-    def Estimate_Network(self):
+    def Estimate_Network(self,MI=False):
         """A method for estimating the full network structure from data. """
         #Initialize...
         self.Y = None
@@ -1885,13 +2074,14 @@ class NetworkInference:
                     print("Estimating edges for node number: ", i)
                     self.NodeNum = i
                     self.Y  = XY_2[:,[i]]
+                    
                     self.X = XY_1
                     self.indY = np.array([self.n])
                     XY = np.hstack((self.X,self.Y))
                     self.bigCorr = np.corrcoef(XY.T)     
                     if self.adjust_correlation:
                         self.bigCorr = (1-self.correlation_adjustment_factor)*self.bigCorr + self.correlation_adjustment_factor*np.eye(self.bigCorr.shape[0])                    
-                    S = self.II_Lasso()
+                    S = self.II_Lasso(MI=MI)
                     B[i,S] = 1 
             else:
                 print("Estimating in parallel with ", self.num_processes, " processes.")
@@ -1937,15 +2127,20 @@ class NetworkInference:
         S = np.where(Lass.coef_!=0)
         return S
     
-    def II_Lasso(self):
+    def II_Lasso(self,MI=False,randomized=False,random_features=100,assume_simple=True):
         n = self.n
         Set = np.arange(n)
         self.CMI_matrix = np.zeros(n)
         for i in range(n):          
             self.indX = np.array([i])
-            self.indZ = np.setdiff1d(Set,self.indX)
+            if not randomized or random_features>n-1:
+                self.indZ = np.setdiff1d(Set,self.indX)
+            else:
+                newSet = np.setdiff1d(Set,self.indX)
+                RC = np.random.choice(newSet,random_features)
+                self.indZ = np.sort(RC)
+            
             if self.X.shape[0]>n:
-                
                 self.Z = self.X[:,self.indZ]
             else:
                 #rp =np.random.permutation(self.indZ)
@@ -1962,16 +2157,25 @@ class NetworkInference:
                 self.indZ = None
                 self.Z = None
                 
+            if MI:
+                self.indZ = None
+                self.Z = None
+            
+            if self.InferenceMethod_oCSE == "GeometricKNN":
+                CMI = self.Compute_CMI_Geometric_KNN(self.X[:,[i]])
                 
-            if self.InferenceMethod_oCSE == 'StudentT':
-                CMI = self.Compute_CMI_StudentT(self.X)
+            elif self.InferenceMethod_oCSE == 'StudentT':
+                CMI = self.Compute_CMI_StudentT(self.X[:,[i]])
             else:
-                CMI = self.Compute_CMI_Gaussian_Fast(self.X)
+                CMI = self.Compute_CMI_Gaussian_Fast(self.X[:,[i]])
             if np.isnan(CMI) or np.isinf(CMI):
                 CMI = 1e-100
             self.CMI_matrix[i] = CMI
+            
+            if assume_simple is True:
+                 self.CMI_matrix[self.NodeNum] = 0
         
-        
+        print(self.CMI_matrix)
         if self.X.shape[0]>n+1:
             LLIC = LassoLarsIC(criterion=self.II_InfCriterion,max_iter=self.max_num_lambdas).fit(self.X*self.CMI_matrix, self.Y.flatten())
         else:
