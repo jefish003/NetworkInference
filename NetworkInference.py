@@ -6,6 +6,7 @@ Created on Tue Apr 29 18:25:12 2025
 """
 
 from sklearn.neighbors import KernelDensity, NearestNeighbors
+from scipy.stats import rankdata
 from sklearn.linear_model import LinearRegression
 import scipy as sp
 from scipy.spatial import distance
@@ -28,16 +29,16 @@ from joblib import Parallel, delayed
 import multiprocessing
 
 """Written by Jeremie Fish, 
-   Last Update: October 2nd 2026
+   Last Update: October 22nd 2026
    
    Depending on method used please cite the appropriate papers..."""
 
 class NetworkInference:
-    """A class for NetworkInference. Version number 0.3"""
+    """A class for NetworkInference. Version number 0.4"""
     def __init__(self):
         
         #Version 
-        self.VersionNum = 0.3
+        self.VersionNum = 0.4
         
         #conditional (causation entropy) return stuff
         self.conditional_returns_set = 'existing_edges'
@@ -73,8 +74,9 @@ class NetworkInference:
         self.KernelBandWidth = None
         self.KernelType = 'gaussian'
         self.KNN_K = 10
-        self.KNN_dist_metric = 'minkowski'
+        self.KNN_dist_metric = 'chebyshev'
         self.Tau = int(1) #Tau is assumed to be 1 always but can be changed
+        self.NumSymbols = 2 #For symbolized dynamics
         
         #oCSE stuff
         self.Num_Shuffles_oCSE = 100
@@ -83,7 +85,7 @@ class NetworkInference:
         
         #Information Informed LASSO stuff
         self.IIkfold = 10 #For crossfold validation when num data points small
-        self.II_InfCriterion = 'bic' #can be aic or bic, bic does better
+        self.II_InfCriterion = 'bic' #can be aic or bic, bic does better in many cases
         self.max_num_lambdas = 100
         
         
@@ -118,6 +120,9 @@ class NetworkInference:
         self.AUC = None
         self.Xshuffle = False
         
+        #Number of random features for information informed lasso
+        self.IIL_RF = 100
+        
         #For student t distribution
         self.StudentT_nu = 5
         
@@ -125,6 +130,12 @@ class NetworkInference:
         self.adjust_correlation = False 
         self.correlation_adjustment_factor = 1e-5
     
+    def set_IIL_RF(self,rf):
+        self.IIL_RF = rf
+    
+    def set_NumSymbols(self,symbols):
+        self.NumSymbols = symbols
+        
     def set_Tent_Map_Coupling(self,sigma):
         self.Tent_Map_Coupling = sigma
     
@@ -308,6 +319,12 @@ class NetworkInference:
         if nu <= 0:
             raise ValueError("Student-t degrees of freedom must be positive.")
         self.StudentT_nu = nu
+
+    def return_IIL_RF(self):
+        return self.IIL_RF
+        
+    def return_NumSymbols(self):
+        return self.NumSymbols
 
     def return_Tent_Map_Coupling(self):
         return self.Tent_Map_Coupling
@@ -525,7 +542,9 @@ class NetworkInference:
         Save_Dict['conditional_returns_set'] = self.condtional_returns_set
         Save_Dict['StudentT_nu'] = self.StudentT_nu
         Save_Dict['adjust_correlation'] = self.adjust_correlation
-        Save_Dict['correlation_adjustment_factor'] = self.correlation_adjustment_factor         
+        Save_Dict['correlation_adjustment_factor'] = self.correlation_adjustment_factor   
+        Save_Dict['NumSymbols'] = self.NumSymbols
+        Save_Dict["IIL_RF"] = self.IIL_RF
   
         Date = datetime.datetime.today().strftime('%Y-%m-%d')
         F = glob.glob('NetworkInference_version_'+str(VersionNum)+'_Date_'+Date+'*.npz')
@@ -617,7 +636,9 @@ class NetworkInference:
         self.set_StudentT_nu(Load_Dict['StudentT_nu'])
         self.set_adjust_correlation(Load_Dict['adjust_correlation'])
         self.set_correlation_adjustment_factor(Load_Dict['correlation_adjustment_factor'])
-    
+        self.set_NumSymbols(Load_Dict['NumSymbols'])
+        self.set_IIL_RF(Load_Dict["IIL_RF"])
+        
     def nchoosek(self,n,k):
         Range = range(1,n+1)
         comb = list(itertools.combinations(Range,k))
@@ -773,7 +794,8 @@ class NetworkInference:
         E = np.random.poisson(Lambs)
         
         X = np.dot(Y,B)+E
-        return X
+        self.XY = X
+        #return X
         
     def Gen_Stochastic_Poisson_Pedeli(self,noiseLevel=0):
         """Stochastic Poisson process -
@@ -1002,7 +1024,140 @@ class NetworkInference:
             
             return 0.5*np.log((SXZ*SYZ)/(SZ*SXYZ))       
        
+    def Symbolize(self, X):
+        """
+        Quantile-based symbolization.
     
+        Parameters
+        ----------
+        X : ndarray
+            T x d data matrix
+        bins : int
+            Number of equiprobable bins.
+    
+        Returns
+        -------
+        S : ndarray
+            Integer-valued symbol matrix.
+        """
+        bins = self.NumSymbols
+        if X.ndim == 1:
+            X = X.reshape(-1,1)
+    
+        T,d = X.shape
+    
+        S = np.zeros((T,d),dtype=int)
+    
+        for j in range(d):
+    
+            edges = np.quantile(
+                X[:,j],
+                np.linspace(0,1,bins+1)
+            )
+    
+            edges[0] -= 1e-12
+            edges[-1] += 1e-12
+    
+            S[:,j] = np.digitize(
+                X[:,j],
+                edges[1:-1]
+            )
+    
+        return S
+
+    
+
+    def CopulaTransform(self,X):
+    
+        if X.ndim == 1:
+            X = X.reshape(-1,1)
+    
+        U = np.zeros_like(X,dtype=float)
+    
+        for j in range(X.shape[1]):
+    
+            U[:,j] = (
+                rankdata(X[:,j])
+                /(len(X)+1)
+            )
+    
+        return U
+    
+    def Entropy_Discrete(self,X):
+        """
+        Discrete entropy of a multivariate symbol process.
+        """
+    
+        if X.ndim == 1:
+            X = X.reshape(-1,1)
+    
+        states, counts = np.unique(
+            X,
+            axis=0,
+            return_counts=True
+        )
+    
+        p = counts / np.sum(counts)
+    
+        return -np.sum(
+            p * np.log(p + 1e-16)
+        )
+    
+    def Compute_MI_Symbolic(
+        self,
+        X):
+
+        SX = self.Symbolize(X)
+    
+        SY = self.Symbolize(
+            self.Y)
+    
+        Hx = self.Entropy_Discrete(SX)
+    
+        Hy = self.Entropy_Discrete(SY)
+    
+        Hxy = self.Entropy_Discrete(
+            np.hstack((SX,SY))
+        )
+    
+        return Hx + Hy - Hxy
+
+    def Compute_CMI_Symbolic(
+        self,
+        X):
+
+        if self.Z is None:
+            return self.Compute_MI_Symbolic(
+                X
+            )
+    
+        SX = self.Symbolize(X)
+    
+        SY = self.Symbolize(
+            self.Y
+        )
+    
+        SZ = self.Symbolize(
+            self.Z
+        )
+    
+        HZ = self.Entropy_Discrete(SZ)
+    
+        HXZ = self.Entropy_Discrete(
+            np.hstack((SX,SZ))
+        )
+    
+        HYZ = self.Entropy_Discrete(
+            np.hstack((SY,SZ))
+        )
+    
+        HXYZ = self.Entropy_Discrete(
+            np.hstack((SX,SY,SZ))
+        )
+    
+        return HXZ + HYZ - HXYZ - HZ
+
+
     def Compute_CMI_Gaussian(self,X):
         """An implementation of the Gaussian conditional mutual information from
         the paper by Sun, Taylor and Bollt entitled: 
@@ -1197,7 +1352,24 @@ class NetworkInference:
         # VP Estimation formula
         I = Digamma(self.KNN_K) - np.mean(Digamma(nxz + 1) + Digamma(nyz + 1) - Digamma(nz + 1))
         return I
-    
+
+    def Compute_Copula_KNN_CMI(self,X):
+        """KNN version (via the paper by Kraskov, Stogbauer and Grassberger called 
+        'Estimating mutual information'
+        of Conditional mutual information for Causation entropy...
+        """
+        
+        SX = self.CopulaTransform(X)
+        SY = self.CopulaTransform(self.Y)
+        if self.Z is None:
+            return self.MutualInfo_KNN(SX,SY)#np.max([self.MutualInfo_KNN(X,self.Y),0])
+        else:
+            SZ = self.CopulaTransform(self.Z)
+            XcatY = np.concatenate((SX,SY),axis=1)
+            MIXYZ = self.MutualInfo_KNN(XcatY,SZ)
+            MIXY = self.MutualInfo_KNN(SX,SY)
+           
+            return MIXY-MIXYZ#np.max([MIXY-MIXYZ,0])           
     
     def Compute_CMI_KNN(self,X):
         """KNN version (via the paper by Kraskov, Stogbauer and Grassberger called 
@@ -1598,6 +1770,12 @@ class NetworkInference:
         if self.InferenceMethod_oCSE == 'Gaussian':
             return self.Compute_CMI_Gaussian_Fast(X)
         
+        elif self.InferenceMethod_oCSE == "CopulaKNN":
+            return self.Compute_Copula_KNN_CMI(X)
+        
+        elif self.InferenceMethod_oCSE == 'Symbolic':
+            return self.Compute_CMI_Symbolic(X)
+                                                
         elif self.InferenceMethod_oCSE == 'KernelDensity':
             return self.Compute_CMI_KernelDensity(X)
         
@@ -2081,7 +2259,7 @@ class NetworkInference:
                     self.bigCorr = np.corrcoef(XY.T)     
                     if self.adjust_correlation:
                         self.bigCorr = (1-self.correlation_adjustment_factor)*self.bigCorr + self.correlation_adjustment_factor*np.eye(self.bigCorr.shape[0])                    
-                    S = self.II_Lasso(MI=MI)
+                    S = self.II_Lasso(MI=MI,random_features=self.IIL_RF)
                     B[i,S] = 1 
             else:
                 print("Estimating in parallel with ", self.num_processes, " processes.")
@@ -2163,6 +2341,10 @@ class NetworkInference:
             
             if self.InferenceMethod_oCSE == "GeometricKNN":
                 CMI = self.Compute_CMI_Geometric_KNN(self.X[:,[i]])
+            
+            elif self.InferenceMethod_oCSE == "Symbolic":
+                CMI = self.Compute_CMI_Symbolic(self.X[:,[i]])
+                #print(CMI)
                 
             elif self.InferenceMethod_oCSE == 'StudentT':
                 CMI = self.Compute_CMI_StudentT(self.X[:,[i]])
@@ -2175,9 +2357,12 @@ class NetworkInference:
             if assume_simple is True:
                  self.CMI_matrix[self.NodeNum] = 0
         
-        print(self.CMI_matrix)
+        #print(self.CMI_matrix)
         if self.X.shape[0]>n+1:
-            LLIC = LassoLarsIC(criterion=self.II_InfCriterion,max_iter=self.max_num_lambdas).fit(self.X*self.CMI_matrix, self.Y.flatten())
+            if not self.II_InfCriterion == 'cv':
+                LLIC = LassoLarsIC(criterion=self.II_InfCriterion,max_iter=self.max_num_lambdas).fit(self.X*self.CMI_matrix, self.Y.flatten())
+            else:
+                LLIC = LassoCV(cv=self.IIkfold,n_alphas=self.max_num_lambdas).fit(self.X*self.CMI_matrix, self.Y.flatten())
         else:
             if not self.parallel_nodes:
                 LLIC = LassoCV(cv=self.IIkfold,n_alphas=self.max_num_lambdas).fit(self.X*self.CMI_matrix, self.Y.flatten())
