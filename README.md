@@ -1,4 +1,5 @@
 # NetworkInference
+***NOTE: Current assumption is that you are using python 3.12***
 A package which includes various versions of the optimal causation entropy (oCSE).
 
 ESSENTIAL READING ON OCSE: Please visit the paper "Causal Network Inference by Optimal Causation Entropy" By Jie Sun, Dane Taylor and Erik Bollt
