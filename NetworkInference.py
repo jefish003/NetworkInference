@@ -27,6 +27,7 @@ from matplotlib import rc
 import time
 from joblib import Parallel, delayed
 import multiprocessing
+import infomeasure as im
 
 """Written by Jeremie Fish, 
    Last Update: October 22nd 2026
@@ -1312,6 +1313,9 @@ class NetworkInference:
         return I
     
     def MutualInfo_KNN(self,X,Y):
+        return im.mutual_information(X,Y,approach='metric',ksg_id=1,k=self.KNN_K)
+    
+    def MutualInfo_KNN_v2(self,X,Y):
         #construct the joint space
         n = X.shape[0]
         JS = np.column_stack((X,Y))
@@ -1372,6 +1376,12 @@ class NetworkInference:
             return MIXY-MIXYZ#np.max([MIXY-MIXYZ,0])           
     
     def Compute_CMI_KNN(self,X):
+        if self.Z is None:
+            return self.MutualInfo_KNN(X,self.Y)
+        else:
+            return im.cmi(X,self.Y,cond=self.Z,approach='ksg',k=self.KNN_K)
+    
+    def Compute_CMI_KNN_v2(self,X):
         """KNN version (via the paper by Kraskov, Stogbauer and Grassberger called 
         'Estimating mutual information'
         of Conditional mutual information for Causation entropy...
@@ -1502,40 +1512,6 @@ class NetworkInference:
     
         return HX + HY - HXY    
     
-    # def MI_GKNN(self,X, Y):
-    #     """A method for estimating Mutual information (which will be 
-    #     needed in Causation entropy) which comes from the paper
-    #     'Geometric k-nearest neighbor estimation of entropy and mutual information'
-    #     by Lord, Sun and Bollt
-    #     """        
-    #     Xdist = cdist(X, X, metric='euclidean')
-    #     Ydist = cdist(Y, Y, metric='euclidean')
-    #     XYdist = cdist(np.hstack((X, Y)), np.hstack((X, Y)), metric='euclidean')
-    
-    #     HX = self.Entropy_GKNN(X, self.KNN_K, Xdist)
-    #     HY = self.Entropy_GKNN(Y, self.KNN_K, Ydist)
-    #     HXY = self.Entropy_GKNN(np.hstack((X, Y)), self.KNN_K, XYdist)
-    
-    #     return HX + HY - HXY      
-    
-    # def Compute_CMI_Geometric_KNN(self,X):
-    #     """A method for estimating CMI (which will be
-    #     needed in Causation entropy) which comes from the paper
-    #     'Geometric k-nearest neighbor estimation of entropy and mutual information'
-    #     by Lord, Sun and Bollt
-    #     """        
-        
-    #     if self.Z is None:
-    #         return self.MI_GKNN(X,self.Y)
-    #     YZdist = cdist(np.hstack((self.Y, self.Z)), np.hstack((self.Y, self.Z)), metric='euclidean')
-    #     XZdist = cdist(np.hstack((X, self.Z)), np.hstack((X, self.Z)), metric='euclidean')
-    #     XYZdist = cdist(np.hstack((X, self.Y,self.Z)), np.hstack((X, self.Y,self.Z)), metric='euclidean')
-    #     Zdist = cdist(self.Z, self.Z, metric='euclidean')
-    #     HZ = self.Entropy_GKNN(self.Z, self.KNN_K, Zdist)
-    #     HXZ = self.Entropy_GKNN(np.hstack((X, self.Z)), self.KNN_K, XZdist)
-    #     HYZ = self.Entropy_GKNN(np.hstack((self.Y, self.Z)), self.KNN_K, YZdist)
-    #     HXYZ = self.Entropy_GKNN(np.hstack((X, self.Y,self.Z)), self.KNN_K, XYZdist)
-    #     return HXZ+HYZ-HXYZ-HZ
 
 
     def Compute_CMI_Geometric_KNN(self,X):
@@ -2297,9 +2273,9 @@ class NetworkInference:
             Lass = LassoLarsIC(criterion=self.II_InfCriterion,max_iter=self.max_num_lambdas).fit(self.X, self.Y.flatten())  
         else:
             if not self.parallel_nodes:
-                Lass = LassoCV(cv=self.IIkfold,n_alphas=self.max_num_lambdas).fit(self.X, self.Y.flatten())
+                Lass = LassoCV(cv=self.IIkfold,alphas=self.max_num_lambdas).fit(self.X, self.Y.flatten())
             else:
-                Lass = LassoCV(cv=self.IIkfold,n_alphas=self.max_num_lambdas,n_jobs=self.num_processes).fit(self.X, self.Y.flatten())
+                Lass = LassoCV(cv=self.IIkfold,alphas=self.max_num_lambdas,n_jobs=self.num_processes).fit(self.X, self.Y.flatten())
             #est_var = self.estimate_noise_variance(Type='Lasso')
             #Lass = LassoLarsIC(criterion=self.II_InfCriterion,noise_variance=est_var[0]).fit(self.X, self.Y.flatten())  
         S = np.where(Lass.coef_!=0)
@@ -2362,12 +2338,12 @@ class NetworkInference:
             if not self.II_InfCriterion == 'cv':
                 LLIC = LassoLarsIC(criterion=self.II_InfCriterion,max_iter=self.max_num_lambdas).fit(self.X*self.CMI_matrix, self.Y.flatten())
             else:
-                LLIC = LassoCV(cv=self.IIkfold,n_alphas=self.max_num_lambdas).fit(self.X*self.CMI_matrix, self.Y.flatten())
+                LLIC = LassoCV(cv=self.IIkfold,alphas=self.max_num_lambdas).fit(self.X*self.CMI_matrix, self.Y.flatten())
         else:
             if not self.parallel_nodes:
-                LLIC = LassoCV(cv=self.IIkfold,n_alphas=self.max_num_lambdas).fit(self.X*self.CMI_matrix, self.Y.flatten())
+                LLIC = LassoCV(cv=self.IIkfold,alphas=self.max_num_lambdas).fit(self.X*self.CMI_matrix, self.Y.flatten())
             else:
-                LLIC = LassoCV(cv=self.IIkfold,n_alphas=self.max_num_lambdas,n_jobs=self.num_processes).fit(self.X*self.CMI_matrix, self.Y.flatten())                
+                LLIC = LassoCV(cv=self.IIkfold,alphas=self.max_num_lambdas,n_jobs=self.num_processes).fit(self.X*self.CMI_matrix, self.Y.flatten())                
             #est_var = self.estimate_noise_variance()
             #LLIC = LassoLarsIC(criterion=self.II_InfCriterion,noise_variance=est_var[0]).fit(self.X*self.CMI_matrix, self.Y.flatten())
         S = np.where(LLIC.coef_!=0)
