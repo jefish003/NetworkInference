@@ -28,7 +28,7 @@ from matplotlib import rc
 import time
 from joblib import Parallel, delayed
 import multiprocessing
-#import infomeasure as im
+import infomeasure as im
 
 """Written by Jeremie Fish, 
    Last Update: November 26th 2026
