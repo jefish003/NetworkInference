@@ -38,6 +38,42 @@ NEWLY ADDED in v0.2 - Parallelization, example code below. Note that if you do n
 CHANGES in v0.3 - Updated KSG KNN to use the more robust (than my own code) infomeasure package -- includes the infomeasure dependency now
 
 NEWLY ADDED in v0.4 - Added both a symbolic MI estimator and a vine copula MI estimator as new non-parametric estimators. 
+
+Below you will find several examples of how to use this code. 
+```
+from NetworkInference import NetworkInference
+import networkx as nx
+import numpy as np
+
+#setup network inference via Information Informed LASSO (IIL) and using
+#the vine copula nonparametric estimator with 25 randomly chosen features
+#to condition on for each node when performing the inference
+NI = NetworkInference()
+NI.set_Overall_Inference_Method('InformationInformed_LASSO')
+NI.set_InferenceMethod_oCSE("VineCopula")
+#Set to 25 random features for conditioning (this is an options specific
+#to information informed lasso)
+NI.set_IIL_RF(25)
+
+#Generate a test dataset of logistic dynamics, note that the parameter is
+#chosen so each individual oscillator is in the chaotic regime
+T = 1000 #number of time samples for the networked logistic map
+NI.set_T(T)
+n = 100 #number of nodes in the network
+p = 0.07 #erdos renyi parameter
+G = nx.erdos_renyi_graph(n,p) #erdos-renyi graph
+A = nx.to_numpy_array(G) #Adjacency matrix of the graph
+NI.set_NetworkAdjacency(A)
+NI.Gen_Logistic_Dynamics(sigma=0.22)
+
+#Estimate the network using IIL with the vine copula as the nonparametric
+#estimator. NOTE IIL defaults to using BIC to determine the sparsity
+#for each node, this can be changed with the NI.set_II_InfCriterion('aic')
+B = NI.Estimate_Network()
+TPR,FPR = NI.Compute_TPR_FPR()
+print(TPR,FPR)
+```
+
 ```
 import numpy as np
 import networkx as nx
