@@ -4,7 +4,8 @@ Created on Tue Apr 29 18:25:12 2025
 
 @author: jefis
 """
-
+from scipy.interpolate import BSpline
+from scipy.optimize import minimize
 from sklearn.neighbors import KernelDensity, NearestNeighbors
 from scipy.stats import rankdata
 from sklearn.linear_model import LinearRegression
@@ -27,12 +28,144 @@ from matplotlib import rc
 import time
 from joblib import Parallel, delayed
 import multiprocessing
-import infomeasure as im
+#import infomeasure as im
 
 """Written by Jeremie Fish, 
-   Last Update: October 22nd 2026
+   Last Update: November 26th 2026
    
    Depending on method used please cite the appropriate papers..."""
+
+
+class BivariateBSplineCopula:
+    def __init__(self, n_internal=5, deg=3, lam=1.5e-2, grid_size=25):
+        self.deg = deg
+        self.lam = lam
+        internal_knots = np.linspace(0, 1, n_internal + 2)[1:-1]
+        self.knots = np.concatenate((np.zeros(deg + 1), internal_knots, np.ones(deg + 1)))
+        self.k = len(self.knots) - deg - 1
+        self.m_in = self.k - 2  # Number of interior control points per axis
+
+        self.grid = np.linspace(0.0, 1.0, grid_size)
+        self.Bg = BSpline.design_matrix(self.grid, self.knots, deg).toarray()
+        self.BtB = self.Bg.T @ self.Bg  # Precompute (k, k) Gram matrix
+
+        D2 = np.diff(np.eye(self.k), n=2, axis=0)
+        self.P = lam * (D2.T @ D2)  # Precompute (k, k) penalty matrix
+
+        self.greville = np.array([np.mean(self.knots[i + 1 : i + deg + 1]) for i in range(self.k)])
+        self.Theta_base = np.zeros((self.k, self.k))
+        self.Theta_base[-1, :] = self.greville
+        self.Theta_base[:, -1] = self.greville
+        self.theta0 = np.outer(self.greville, self.greville)[1:-1, 1:-1].ravel()
+
+        # Precompute linear inequality matrix A_ineq @ inner >= 1e-5 - b_ineq
+        self._build_constraints()
+        self.eye = np.eye(self.k)
+        self.Theta_opt = None
+
+    def _build_constraints(self):
+        k, m = self.k, self.m_in
+        n_con = (k - 1) ** 2
+        A = np.zeros((n_con, m * m))
+        b = np.zeros(n_con)
+
+        row = 0
+        for i in range(k - 1):
+            for j in range(k - 1):
+                # Theta[i+1, j+1] - Theta[i+1, j] - Theta[i, j+1] + Theta[i, j]
+                corners = [(i + 1, j + 1, 1.0), (i + 1, j, -1.0), (i, j + 1, -1.0), (i, j, 1.0)]
+                const_val = 0.0
+                for r_idx, c_idx, sign in corners:
+                    if 1 <= r_idx <= m and 1 <= c_idx <= m:
+                        col = (r_idx - 1) * m + (c_idx - 1)
+                        A[row, col] = sign
+                    else:
+                        const_val += sign * self.Theta_base[r_idx, c_idx]
+                b[row] = const_val - 1e-5
+                row += 1
+
+        self.slsqp_con = {
+            "type": "ineq",
+            "fun": lambda x: A @ x + b,
+            "jac": lambda x: A,
+        }
+
+    def _fast_ecdf_grid(self, u, v):
+        """O(T) empirical copula evaluation on self.grid via 2D histogram cumsum."""
+        # Map values to grid bin indices [0, grid_size - 1]
+        idx_u = np.searchsorted(self.grid, u, side="left")
+        idx_v = np.searchsorted(self.grid, v, side="left")
+        G = len(self.grid)
+        idx_u = np.clip(idx_u, 0, G - 1)
+        idx_v = np.clip(idx_v, 0, G - 1)
+
+        counts = np.zeros((G, G), dtype=np.float64)
+        np.add.at(counts, (idx_u, idx_v), 1.0)
+        return np.cumsum(np.cumsum(counts, axis=0), axis=1) / len(u)
+
+    def fit(self, u, v):
+        C_emp = self._fast_ecdf_grid(u, v)
+        Bt_C_B = self.Bg.T @ C_emp @ self.Bg  # Precompute (k, k) projection
+        k, m = self.k, self.m_in
+        BtB, P = self.BtB, self.P
+        T_buf = self.Theta_base.copy()
+
+        def loss_and_grad(inner):
+            T_buf[1:-1, 1:-1] = inner.reshape(m, m)
+            # Matrix-expanded quadratic objective + exact gradient
+            BtB_T = BtB @ T_buf
+            M = BtB_T @ BtB - Bt_C_B
+            P_T = P @ T_buf
+            T_P = T_buf @ P
+
+            # Objective: trace(T^T BtB T BtB) - 2 trace(T^T Bt_C_B) + trace(T^T P T) + trace(T P T^T)
+            val = (
+                np.sum(T_buf * (BtB_T @ BtB))
+                - 2.0 * np.sum(T_buf * Bt_C_B)
+                + np.sum(T_buf * (P_T + T_P))
+            )
+            grad_full = 2.0 * (M + P_T + T_P)
+            return val, grad_full[1:-1, 1:-1].ravel()
+
+        res = minimize(
+            loss_and_grad,
+            self.theta0,
+            method="SLSQP",
+            jac=True,
+            bounds=[(0.0, 1.0)] * (m * m),
+            constraints=self.slsqp_con,
+            options={"ftol": 1e-8, "maxiter": 150},
+        )
+        T_opt = self.Theta_base.copy()
+        T_opt[1:-1, 1:-1] = res.x.reshape(m, m)
+        self.Theta_opt = T_opt
+        return self
+
+    def basis_and_deriv(self, pts):
+        B = BSpline.design_matrix(pts, self.knots, self.deg).toarray()
+        dB = np.column_stack([
+            BSpline(self.knots, self.eye[i], self.deg).derivative(1)(pts)
+            for i in range(self.k)
+        ])
+        return B, dB
+
+    def mutual_information_from_derivs(self, dBu, dBv):
+        c_vals = np.maximum(np.sum((dBu @ self.Theta_opt) * dBv, axis=1), 1e-12)
+        return float(np.mean(np.log(c_vals)))
+
+    def mutual_information(self, u, v):
+        _, dBu = self.basis_and_deriv(u)
+        _, dBv = self.basis_and_deriv(v)
+        return self.mutual_information_from_derivs(dBu, dBv)
+
+    def h_functions(self, u, v):
+        Bu, dBu = self.basis_and_deriv(u)
+        Bv, dBv = self.basis_and_deriv(v)
+        h_u_given_v = np.clip(np.sum((Bu @ self.Theta_opt) * dBv, axis=1), 1e-6, 1.0 - 1e-6)
+        h_v_given_u = np.clip(np.sum((dBu @ self.Theta_opt) * Bv, axis=1), 1e-6, 1.0 - 1e-6)
+        return h_u_given_v, h_v_given_u
+
+
 
 class NetworkInference:
     """A class for NetworkInference. Version number 0.4"""
@@ -130,6 +263,37 @@ class NetworkInference:
         #Potentially handle data issue, set to true to adjust correlation matrix to handle 0's
         self.adjust_correlation = False 
         self.correlation_adjustment_factor = 1e-5
+
+    	# Vine Copula CMI settings
+        self.Copula_Internal_Knots = 5
+        self.Copula_Degree = 3
+        self.Copula_Lambda = 1.5e-2
+        self.Copula_Grid_Size = 25
+
+        self.Copula_Template = None
+        self.Copula_Shift_Surrogates = True
+        # Vine copula significance testing
+
+        self.Copula_Min_Shift = None
+    
+    def set_Copula_Min_Shift(self,s):
+        self.Copula_Min_Shift = s    
+    
+    def set_Copula_Shift_Surrogates(self,Truth):
+        self.Copula_Shift_Surrogates = Truth
+        
+    def set_Copula_Internal_Knots(self,k):
+        self.Copula_Internal_Knots = k
+    
+    def set_Copula_Degree(self,d):
+        self.Copula_Degree = d
+    
+    def set_Copula_Lambda(self,l):
+        self.Copula_Lambda = l
+    
+    def set_Copula_Grid_Size(self,g):
+        self.Copula_Grid_Size = g
+
     
     def set_IIL_RF(self,rf):
         self.IIL_RF = rf
@@ -320,6 +484,24 @@ class NetworkInference:
         if nu <= 0:
             raise ValueError("Student-t degrees of freedom must be positive.")
         self.StudentT_nu = nu
+        
+    def return_Copula_Min_Shift(self):
+        return self.Copula_Min_Shift
+    
+    def return_Copula_Shift_Surrogates(self):
+        return self.Copula_Shift_Surrogates
+    
+    def return_Copula_Internal_Knots(self):
+        return self.Copula_Internal_Knots
+    
+    def return_Copula_Degree(self):
+        return self.Copula_Degree
+    
+    def return_Copula_Lambda(self):
+        return self.Copula_Lambda
+    
+    def return_Copula_Grid_Size(self):
+        return self.Copula_Grid_Size
 
     def return_IIL_RF(self):
         return self.IIL_RF
@@ -546,7 +728,13 @@ class NetworkInference:
         Save_Dict['correlation_adjustment_factor'] = self.correlation_adjustment_factor   
         Save_Dict['NumSymbols'] = self.NumSymbols
         Save_Dict["IIL_RF"] = self.IIL_RF
-  
+        Save_Dict["Copula_Internal_Knots"] = self.Copula_Internal_Knots
+        Save_Dict["Copula_Degree"] = self.Copula_Degree
+        Save_Dict["Copula_Lambda"] = self.Copula_Lambda
+        Save_Dict["Copula_Grid_Size"] = self.Copula_Grid_Size
+        Save_Dict["Copula_Shift_Surrogates"] = self.Copula_Shift_Surrogates
+        Save_Dict["Copula_Min_Shift"] = self.Copula_Min_Shift
+        
         Date = datetime.datetime.today().strftime('%Y-%m-%d')
         F = glob.glob('NetworkInference_version_'+str(VersionNum)+'_Date_'+Date+'*.npz')
         num = len(F)+1
@@ -639,6 +827,13 @@ class NetworkInference:
         self.set_correlation_adjustment_factor(Load_Dict['correlation_adjustment_factor'])
         self.set_NumSymbols(Load_Dict['NumSymbols'])
         self.set_IIL_RF(Load_Dict["IIL_RF"])
+        self.set_Copula_Internal_Knots(Load_Dict["Copula_Internal_Knots"])
+        self.set_Copula_Degree(Load_Dict["Copula_Degree"])
+        self.set_Copula_Lambda(Load_Dict["Copula_Lambda"])
+        self.set_Copula_Grid_Size(Load_Dict["Copula_Grid_Size"])
+        self.set_Copula_Shift_Surrogates(Load_Dict["Copula_Shift_Surrogates"])
+        self.set_Copula_Min_Shift(Load_Dict["Copula_Min_Shift"])
+        
         
     def nchoosek(self,n,k):
         Range = range(1,n+1)
@@ -685,8 +880,10 @@ class NetworkInference:
         T = self.T
         A = self.NetworkAdjacency
         #Must adjust the adjacency matrix so that dynamics stay in [0,1]
-        A = A/np.sum(A,axis=1)
-        A = A.T 
+        row_sums = A.sum(axis=1, keepdims=True)
+        row_sums[row_sums == 0] = 1
+        A = A / row_sums
+        #A = A.T 
         A[np.isnan(A)] = 0
         A[np.isinf(A)] = 0
         #Since the row sums equal to 1 the Laplacian matrix is easy...
@@ -708,8 +905,9 @@ class NetworkInference:
         A = self.NetworkAdjacency
         self.Tent_Map_Coupling = sigma
         #Must adjust the adjacency matrix so that dynamics stay in [0,1]
-        A = A/np.sum(A,axis=1)
-        A = A.T 
+        row_sums = A.sum(axis=1, keepdims=True)
+        row_sums[row_sums == 0] = 1
+        A = A / row_sums
         A[np.isnan(A)] = 0
         A[np.isinf(A)] = 0
         #Since the row sums equal to 1 the Laplacian matrix is easy...
@@ -733,10 +931,13 @@ class NetworkInference:
         self.Logistic_Coupling = sigma
         A = self.NetworkAdjacency
         #Must adjust the adjacency matrix so that dynamics stay in [0,1]
-        A = A/np.sum(A,axis=1)
-        A = A.T 
+        row_sums = A.sum(axis=1, keepdims=True)
+        row_sums[row_sums == 0] = 1
+        A = A / row_sums
+        #A = A.T 
         A[np.isnan(A)] = 0
         A[np.isinf(A)] = 0
+        
         #Since the row sums equal to 1 the Laplacian matrix is easy...
         L = np.eye(self.n)-A
         L = np.array(L)
@@ -911,8 +1112,138 @@ class NetworkInference:
             XY[t, :] = A @ XY[t-1, :] + eps
     
         self.XY = XY
+
+    def Generate_Shift_Surrogate(self,x):
+    
+        T = len(x)
+    
+        if self.Copula_Min_Shift is None:
+            min_shift = max(1,T//10)
+        else:
+            min_shift = self.Copula_Min_Shift
+    
+        shift = np.random.randint(
+            min_shift,
+            T-min_shift
+        )
+    
+        return np.roll(x,shift)
+    
+    def Standard_Shuffle_Test_Vine(self, X, Ent, alpha):
+    
+        self.Xshuffle = True
+    
+        ns = self.Num_Shuffles_oCSE
+    
+        SurrogateCount = 0
+    
+        for i in range(ns):
+    
+            Xshuff = self.Generate_Shift_Surrogate(X)
+    
+            EntSurr = self.Compute_CMI_VineCopula(Xshuff)
+    
+            if EntSurr >= Ent:
+                SurrogateCount += 1
+    
+        #
+        # Convert count into the equivalent percentile threshold logic
+        #
+    
+        pvalue = (SurrogateCount + 1)/(ns + 1)
+    
+        #
+        # Reconstruct threshold-style pass/fail
+        #
+    
+        Dict = {
+            'Threshold': None,
+            'Value': Ent,
+            'Pass': pvalue < alpha
+        }
+    
+        self.Dict = Dict
+    
+        self.Xshuffle = False
+    
+        return Dict
         
+    def Initialize_Copula_Template(self):
+
+        self.Copula_Template = BivariateBSplineCopula(
+        n_internal=self.Copula_Internal_Knots,
+        deg=self.Copula_Degree,
+        lam=self.Copula_Lambda,
+        grid_size=self.Copula_Grid_Size
+        )   
+    
+    def CopulaTransform1D(self,x):
+        return (np.argsort(np.argsort(x))+0.5)/len(x)
+    
+    def VineCondition(self,u_target,U_cond_list):
+        """Returns F(target | Z_1, ..., Z_m) reusing a single BivariateBSplineCopula template."""
+        if not U_cond_list:
+            return u_target
+        m = len(U_cond_list)
+        nodes = list(U_cond_list) + [u_target]
+        v_left, v_right = nodes[:-1], nodes[1:]
+
+        for _ in range(m):
+            n_pairs = len(v_left)
+            h_l_r, h_r_l = [None] * n_pairs, [None] * n_pairs
+            for j in range(n_pairs):
+                self.Copula_Template.fit(v_left[j], v_right[j])
+                h_l_r[j], h_r_l[j] = self.Copula_Template.h_functions(v_left[j], v_right[j])
+            if n_pairs == 1:
+                return h_r_l[0]
+            v_left = h_l_r[:-1]
+            v_right = h_r_l[1:]
+       
+    def Compute_CMI_VineCopula(self,X):
+        if self.Copula_Template is None:
+            self.Initialize_Copula_Template()
+        u_x = self.CopulaTransform(X)[:,0]
+        u_y = self.CopulaTransform(self.Y)[:,0]
+        if self.Z is None:
+
+            self.Copula_Template.fit(
+                u_x,
+                u_y
+                    )
         
+
+            return self.Copula_Template.mutual_information(
+                u_x,
+                u_y
+                )
+        Uz = []
+
+        for j in range(self.Z.shape[1]):
+
+            Uz.append(
+                self.CopulaTransform(
+                    self.Z[:,[j]]
+                    )[:,0]
+                )
+        u_x_cond = self.VineCondition(
+            u_x,
+            Uz
+            )
+
+        u_y_cond = self.VineCondition(
+            u_y,
+            Uz
+            )
+        self.Copula_Template.fit(
+            u_x_cond,
+            u_y_cond
+            )
+
+        return self.Copula_Template.mutual_information(
+            u_x_cond,
+            u_y_cond
+            )
+
        
     def Compute_CMI_Gaussian_Fast(self,X):
         """An implementation of the Gaussian conditional mutual information from
@@ -1234,9 +1565,6 @@ class NetworkInference:
     def Compute_CMI_Laplace(self,X):
         Blah = 1
     
-    def Compute_CMI_Histogram(self,X):
-        Blah = 1
-        
     
     def Compute_Entropy_KernelDensity(self,X):
         if self.KernelBandWidth is None:
@@ -1746,6 +2074,9 @@ class NetworkInference:
         if self.InferenceMethod_oCSE == 'Gaussian':
             return self.Compute_CMI_Gaussian_Fast(X)
         
+        elif self.InferenceMethod_oCSE == 'VineCopula':
+            return self.Compute_CMI_VineCopula(X)
+
         elif self.InferenceMethod_oCSE == "CopulaKNN":
             return self.Compute_Copula_KNN_CMI(X)
         
@@ -1811,9 +2142,15 @@ class NetworkInference:
             Argmax = Ents.argmax()
             X = self.X[:,[SetCheck[Argmax]]]
             if not self.parallel_shuffles:
-                Dict = self.Standard_Shuffle_Test_oCSE(X,Ents[Argmax],self.Forward_oCSE_alpha)
+                if not self.InferenceMethod_oCSE == 'VineCopula':
+                    Dict = self.Standard_Shuffle_Test_oCSE(X,Ents[Argmax],self.Forward_oCSE_alpha)
+                else:
+                    Dict = self.Standard_Shuffle_Test_Vine(X,Ents[Argmax],self.Forward_oCSE_alpha)
             else:
-                Dict = self.Parallel_Shuffle_Test_oCSE(X,Ents[Argmax],self.Forward_oCSE_alpha)
+                if not self.InferenceMethod_oCSE == 'VineCopula':
+                    Dict = self.Parallel_Shuffle_Test_oCSE(X,Ents[Argmax],self.Forward_oCSE_alpha)
+                else:
+                    raise ValueError("Sorry Parallel is currently not implemented for VineCopula")
                
             if Dict['Pass']:
                 S.append(SetCheck[Argmax])
@@ -1886,9 +2223,16 @@ class NetworkInference:
                 self.Z = None
             Ent = self.Compute_CMI(X)
             if not self.parallel_shuffles:
-                Dict = self.Standard_Shuffle_Test_oCSE(X,Ent,self.Backward_oCSE_alpha)
+                if not self.InferenceMethod_oCSE == 'VineCopula':
+                    Dict = self.Standard_Shuffle_Test_oCSE(X,Ent,self.Backward_oCSE_alpha)
+                else:
+                    Dict = self.Standard_Shuffle_Test_Vine(X,Ent,self.Backward_oCSE_alpha)
+              
             else:
-                Dict = self.Parallel_Shuffle_Test_oCSE(X,Ent,self.Backward_oCSE_alpha)
+                if not self.InferenceMethod_oCSE == 'VineCopula':
+                    Dict = self.Parallel_Shuffle_Test_oCSE(X,Ent,self.Backward_oCSE_alpha)
+                else:
+                    raise ValueError("Sorry Parallel is currently not implemented for VineCopula")
             if not Dict['Pass']:
                 Sn = np.setdiff1d(Sn,S[RP[i]])
             
@@ -2317,6 +2661,9 @@ class NetworkInference:
             
             if self.InferenceMethod_oCSE == "GeometricKNN":
                 CMI = self.Compute_CMI_Geometric_KNN(self.X[:,[i]])
+            
+            elif self.InferenceMethod_oCSE =="VineCopula":
+                CMI = self.Compute_CMI_VineCopula(self.X[:,[i]])
             
             elif self.InferenceMethod_oCSE == "Symbolic":
                 CMI = self.Compute_CMI_Symbolic(self.X[:,[i]])
