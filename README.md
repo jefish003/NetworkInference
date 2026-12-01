@@ -22,6 +22,7 @@ matplotlib,
 time,
 multiprocessing,
 joblib.
+infomeasure (you can comment this out if you do not plan to use the k-Nearest Neighbors algorithm for mutual information). 
 
 This code has been tested on python 3.8+, so earlier versions of python may not work (as some functionalities in the libraries may not have existed in prior versions), so you may try python 3.7 or earlier at your own risk.
 
@@ -33,6 +34,10 @@ Documentation:
 v0.2 included bug fixes as well. 
 
 NEWLY ADDED in v0.2 - Parallelization, example code below. Note that if you do not use set_num_processes then the number of processes is automatically set to the max[# threads -1, 1] (so we don't set number of processes to 0). 
+
+CHANGES in v0.3 - Updated KSG KNN to use the more robust (than my own code) infomeasure package -- includes the infomeasure dependency now
+
+NEWLY ADDED in v0.4 - Added both a symbolic MI estimator and a vine copula MI estimator as new non-parametric estimators. 
 ```
 import numpy as np
 import networkx as nx
