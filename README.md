@@ -73,7 +73,7 @@ B = NI.Estimate_Network()
 TPR,FPR = NI.Compute_TPR_FPR()
 print(TPR,FPR)
 ```
-
+Traditional example below, for the Gaussian random variable case.  
 ```
 import numpy as np
 import networkx as nx
